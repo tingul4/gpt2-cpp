@@ -204,6 +204,119 @@ struct SelfAttention {
 std::vector<char> global_byte_buffer;
 std::unordered_map<std::string, Tensor> state_dict;
 
+// =============================
+// Module: Transformer Block
+// =============================
+struct Block {
+    LayerNorm ln_1;
+    SelfAttention attn;
+    LayerNorm ln_2;
+    
+    // MLP 兩層
+    Linear mlp_c_fc;
+    Linear mlp_c_proj;
+
+    Block(Tensor ln_1_w, Tensor ln_1_b,
+          Tensor attn_c_attn_w, Tensor attn_c_attn_b, Tensor attn_c_proj_w, Tensor attn_c_proj_b,
+          Tensor ln_2_w, Tensor ln_2_b,
+          Tensor mlp_c_fc_w, Tensor mlp_c_fc_b, Tensor mlp_c_proj_w, Tensor mlp_c_proj_b,
+          int n_heads, int n_embd)
+        : ln_1(ln_1_w, ln_1_b),
+          attn(attn_c_attn_w, attn_c_attn_b, attn_c_proj_w, attn_c_proj_b, n_heads, n_embd),
+          ln_2(ln_2_w, ln_2_b),
+          mlp_c_fc(mlp_c_fc_w, mlp_c_fc_b),
+          mlp_c_proj(mlp_c_proj_w, mlp_c_proj_b) {}
+
+    Eigen::MatrixXf forward(const Eigen::MatrixXf& x) {
+        // 第一條殘差路徑 (Residual Connection): x = x + Attention(LayerNorm(x))
+        Eigen::MatrixXf x_norm1 = ln_1.forward(x);
+        Eigen::MatrixXf a = attn.forward(x_norm1);
+        Eigen::MatrixXf x1 = x + a;
+
+        // 第二條殘差路徑: x = x + MLP(LayerNorm(x))
+        Eigen::MatrixXf x_norm2 = ln_2.forward(x1);
+        // MLP 前向傳播: Fc -> GELU -> Proj
+        Eigen::MatrixXf m = mlp_c_proj.forward(gelu(mlp_c_fc.forward(x_norm2)));
+        Eigen::MatrixXf x2 = x1 + m;
+
+        return x2;
+    }
+};
+
+// =============================
+// Module: GPT Model 本體
+// =============================
+struct GPT {
+    Tensor wte; // 詞嵌入 (Token Embedding)
+    Tensor wpe; // 位置嵌入 (Positional Embedding)
+    std::vector<Block> h; // 多個 Transformer 區塊
+    LayerNorm ln_f; // 最終的 LayerNorm
+
+    int n_heads;
+    int n_layer;
+    int n_embd;
+
+    GPT(int n_layer, int n_heads, int n_embd) 
+        : n_heads(n_heads), n_layer(n_layer), n_embd(n_embd),
+          // 這裡由於 state_dict 是全域變數，我們可以在初始化這裡抓取
+          wte(state_dict["wte.weight"]),
+          wpe(state_dict["wpe.weight"]),
+          ln_f(state_dict["ln_f.weight"], state_dict["ln_f.bias"]) 
+    {
+        // 抓取所有的 12 層 Block
+        for (int i = 0; i < n_layer; ++i) {
+            std::string prefix = "h." + std::to_string(i) + ".";
+            h.emplace_back(
+                state_dict[prefix + "ln_1.weight"], state_dict[prefix + "ln_1.bias"],
+                state_dict[prefix + "attn.c_attn.weight"], state_dict[prefix + "attn.c_attn.bias"],
+                state_dict[prefix + "attn.c_proj.weight"], state_dict[prefix + "attn.c_proj.bias"],
+                state_dict[prefix + "ln_2.weight"], state_dict[prefix + "ln_2.bias"],
+                state_dict[prefix + "mlp.c_fc.weight"], state_dict[prefix + "mlp.c_fc.bias"],
+                state_dict[prefix + "mlp.c_proj.weight"], state_dict[prefix + "mlp.c_proj.bias"],
+                n_heads, n_embd
+            );
+        }
+    }
+
+    // 將一串 Token ID (例如：[15496, 11, 314]) 轉換成 logits 輸出
+    Eigen::MatrixXf forward(const std::vector<int>& tokens) {
+        int seq_len = tokens.size();
+        
+        // 準備初始的 x 矩陣 (seq_len, n_embd)
+        Eigen::MatrixXf x(seq_len, n_embd);
+
+        // --- 1. 嵌入層查表 (Embedding Lookup) ---
+        for (int i = 0; i < seq_len; ++i) {
+            int token_id = tokens[i];
+            
+            // 從這兩張表 (Word 和 Position) 中抓取對應的 vector 相加
+            // wte 形狀是 (50257, 768)
+            // wpe 形狀是 (1024, 768)
+            Eigen::VectorXf token_emb = wte.map().row(token_id);
+            Eigen::VectorXf pos_emb = wpe.map().row(i);
+            
+            x.row(i) = token_emb + pos_emb;
+        }
+
+        // --- 2. 依次通過所有 Transformer Block ---
+        for (int i = 0; i < n_layer; ++i) {
+            x = h[i].forward(x);
+        }
+
+        // --- 3. 經過最終的 LayerNorm ---
+        x = ln_f.forward(x);
+
+        // --- 4. 輸出語言模型 Logits ---
+        // GPT-2 的最後運算非常巧妙：它把 lm_head 的權重「借用」了 wte (Word Token Embedding) !
+        // 數學上： logits = x @ wte^T
+        // 這裡 x 是 (seq_len, 768)，wte.transpose() 是 (768, 50257) 
+        // 出來的 logits 會是 (seq_len, 50257)
+        Eigen::MatrixXf logits = x * wte.map().transpose();
+
+        return logits;
+    }
+};
+
 void load_safetensors(const std::string& filename) {
     // 以二進制 (binary) 和尋址到檔尾 (ate) 的模式開啟，以便獲取檔案大小
     std::ifstream file(filename, std::ios::binary | std::ios::ate);
@@ -278,35 +391,19 @@ int main() {
     load_safetensors(model_path);
 
     // -- 測試 Linear 與 LayerNorm 是否能運作 --
-    if (state_dict.count("h.0.ln_1.weight")) {
-        LayerNorm ln_1(state_dict["h.0.ln_1.weight"], state_dict["h.0.ln_1.bias"]);
-        std::cout << "\n[Test] h.0.ln_1 (LayerNorm) created successfully.\n";
-        
-        // 丟一個隨機的 2x768 矩陣進去測試
-        Eigen::MatrixXf dummy_input = Eigen::MatrixXf::Random(2, 768);
-        Eigen::MatrixXf out = ln_1.forward(dummy_input);
-        std::cout << "LayerNorm output shape: " << out.rows() << "x" << out.cols() << "\n";
-    }
+    std::cout << "\nBuilding GPT-2 model..." << std::endl;
+    GPT model(12, 12, 768); // 12層, 12個head, 768維度
+    std::cout << "[Test] GPT model created successfully!\n";
 
-    if (state_dict.count("h.0.mlp.c_fc.weight")) {
-        Linear mlp_fc(state_dict["h.0.mlp.c_fc.weight"], state_dict["h.0.mlp.c_fc.bias"]);
-        std::cout << "[Test] h.0.mlp.c_fc (Linear) created successfully.\n";
-    }
+    // 模擬一個手寫的 Token 陣列： "Hello World"
+    std::vector<int> dummy_tokens = {15496, 2159};
+    std::cout << "Running Forward Pass for 2 tokens...\n";
+    Eigen::MatrixXf logits = model.forward(dummy_tokens);
     
-    if (state_dict.count("h.0.attn.c_attn.weight")) {
-        // gpt2 的 n_embd 是 768，n_heads 是 12
-        SelfAttention attn(state_dict["h.0.attn.c_attn.weight"], state_dict["h.0.attn.c_attn.bias"],
-                           state_dict["h.0.attn.c_proj.weight"], state_dict["h.0.attn.c_proj.bias"],
-                           12, 768);
-        std::cout << "[Test] h.0.attn (SelfAttention) created successfully.\n";
-        
-        // 這裡暫時先不 forward 測試，等你寫好 todo 之後再解開測試！
-        Eigen::MatrixXf dummy_seq = Eigen::MatrixXf::Random(5, 768); // batch=1, seq_len=5
-        Eigen::MatrixXf attn_out = attn.forward(dummy_seq);
-        std::cout << "Attention output shape: " << attn_out.rows() << "x" << attn_out.cols() << "\n";
-    }
+    std::cout << "Logits shape: " << logits.rows() << "x" << logits.cols() << "\n";
+    std::cout << "Top-left 2x3 logits:\n" << logits.block(0, 0, 2, 3) << "\n";
     
-    std::cout << "Step 3 Finished!\n";
+    std::cout << "\nStep 5 Finished! We have a working GPT-2 forward pass.\n";
     
     return 0;
 }
