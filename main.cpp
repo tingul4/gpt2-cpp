@@ -66,6 +66,40 @@ struct Linear {
     }
 };
 
+// =============================
+// Module: LayerNorm
+// =============================
+struct LayerNorm {
+  Tensor weight;
+  Tensor bias;
+  float eps;
+  LayerNorm(Tensor w, Tensor b, float epsilon = 1e-5) : weight(w), bias(b), eps(epsilon) {}
+
+  Eigen::MatrixXf forward(const Eigen::MatrixXf& x) {
+      // 1. 計算每個 row (seq_len) 的平均值 (mean)
+      Eigen::VectorXf mean = x.rowwise().mean();
+      
+      // 2. x - mean (Centered)
+      Eigen::MatrixXf centered = x.colwise() - mean;
+      
+      // 3. 計算每個 row 的變異數 (variance)
+      Eigen::VectorXf var = (centered.array().square()).matrix().rowwise().mean();
+      
+      // 4. 計算標準差 (standard deviation) = sqrt(var + eps)
+      Eigen::VectorXf std = (var.array() + eps).sqrt();
+      
+      // 5. 正規化 (Normalized) x_norm = centered / std
+      Eigen::MatrixXf normalized = centered.array().colwise() / std.array();
+      
+      // 6. 乘上 weight 並加上 bias: (x_norm * weight) + bias
+      // 因為 weight 和 bias 是 1D array，我們要用 broadcasting
+      Eigen::MatrixXf out = normalized.array().rowwise() * weight.map().row(0).array();
+      out.rowwise() += bias.map().row(0);
+      
+      return out;
+  }
+};
+
 // 宣告一個全域或類別內的變數來存放所有的 Tensor，確保生命週期夠長
 std::vector<char> global_byte_buffer;
 std::unordered_map<std::string, Tensor> state_dict;
@@ -102,8 +136,8 @@ void load_safetensors(const std::string& filename) {
 
     // 3. 剩下的檔案為原始的二進制權重資料
     std::streamsize binary_data_size = file_size - 8 - header_len;
-    std::vector<char> byte_buffer(binary_data_size);
-    file.read(byte_buffer.data(), binary_data_size);
+    global_byte_buffer.resize(binary_data_size);
+    file.read(global_byte_buffer.data(), binary_data_size);
 
     std::cout << "Successfully loaded " << binary_data_size / (1024*1024) << " MB of raw tensor data.\n";
     
@@ -142,6 +176,24 @@ int main() {
     
     std::cout << "Loading Safetensors..." << std::endl;
     load_safetensors(model_path);
+
+    // -- 測試 Linear 與 LayerNorm 是否能運作 --
+    if (state_dict.count("h.0.ln_1.weight")) {
+        LayerNorm ln_1(state_dict["h.0.ln_1.weight"], state_dict["h.0.ln_1.bias"]);
+        std::cout << "\n[Test] h.0.ln_1 (LayerNorm) created successfully.\n";
+        
+        // 丟一個隨機的 2x768 矩陣進去測試
+        Eigen::MatrixXf dummy_input = Eigen::MatrixXf::Random(2, 768);
+        Eigen::MatrixXf out = ln_1.forward(dummy_input);
+        std::cout << "LayerNorm output shape: " << out.rows() << "x" << out.cols() << "\n";
+    }
+
+    if (state_dict.count("h.0.mlp.c_fc.weight")) {
+        Linear mlp_fc(state_dict["h.0.mlp.c_fc.weight"], state_dict["h.0.mlp.c_fc.bias"]);
+        std::cout << "[Test] h.0.mlp.c_fc (Linear) created successfully.\n";
+    }
+    
+    std::cout << "Step 3 Finished!\n";
     
     return 0;
 }
