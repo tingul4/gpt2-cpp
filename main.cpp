@@ -7,6 +7,10 @@
 #include "json.hpp"
 using json = nlohmann::json;
 
+#include <Eigen/Dense>
+
+// 定義一個 RowMajor 的動態大小矩陣型別，對標 numpy array
+typedef Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> MatrixXfRow;
 
 void load_safetensors(const std::string& filename) {
     // 以二進制 (binary) 和尋址到檔尾 (ate) 的模式開啟，以便獲取檔案大小
@@ -47,11 +51,37 @@ void load_safetensors(const std::string& filename) {
     
     // 之後我們會根據 JSON 內的 "data_offsets" 屬性
     // 將 byte_buffer 切段，並載入到 Eigen 的 Matrix / Tensor 物件中
+    // 試著讀取一個特定的權重，例如 "wte.weight" (Word Token Embeddings)
+    std::string test_layer_name = "wte.weight";
+    if (header.contains(test_layer_name)) {
+        auto layer_info = header[test_layer_name];
+        
+        // 取得 shape 與 offset
+        std::vector<int> shape = layer_info["shape"];
+        std::vector<size_t> offsets = layer_info["data_offsets"];
+        std::string dtype = layer_info["dtype"];
+        
+        std::cout << "Layer: " << test_layer_name << "\n";
+        std::cout << "Shape: [" << shape[0] << ", " << shape[1] << "]\n";
+        std::cout << "Dtype: " << dtype << "\n";
+        
+        // 如果是 F32，把 char buffer 轉換成 float pointer 並映射成 Eigen 矩陣
+        if (dtype == "F32") {
+            // 計算浮點陣列的起始指標
+            float* data_ptr = reinterpret_cast<float*>(byte_buffer.data() + offsets[0]);
+            
+            // 使用 Zero-copy Map
+            Eigen::Map<MatrixXfRow> weight_matrix(data_ptr, shape[0], shape[1]);
+            
+            // 印出前 3x3 個元素看看，這就像 python 裡的 print(wte.weight[:3, :3])
+            std::cout << "First 3x3 elements:\n" << weight_matrix.block(0, 0, 3, 3) << "\n";
+        }
+    }
 }
 
 int main() {
-    // 假設你將剛剛從 python 下載的 gpt2.safetensors 放在同一個目錄下
-    std::string model_path = "gpt2.safetensors"; 
+    // 指向正確的路徑 (相對於 build 資料夾)
+    std::string model_path = "../gpt2.safetensors"; 
     
     std::cout << "Loading Safetensors..." << std::endl;
     load_safetensors(model_path);
