@@ -1,0 +1,3 @@
+- ```curl -JL https://huggingface.co/openai-community/gpt2/resolve/main/model.safetensors -o gpt2.safetensors```
+- ```wget https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp```
+- ```wget https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz && tar -xzf eigen-3.4.0.tar.gz && rm eigen-3.4.0.tar.gz```
