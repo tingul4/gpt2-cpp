@@ -100,6 +100,106 @@ struct LayerNorm {
   }
 };
 
+// =============================
+// Module: Self-Attention
+// =============================
+struct SelfAttention {
+    Linear c_attn;
+    Linear c_proj;
+    int n_heads;
+    int head_dim;
+
+    SelfAttention(Tensor c_attn_w, Tensor c_attn_b, 
+                  Tensor c_proj_w, Tensor c_proj_b, 
+                  int num_heads, int n_embd) 
+        : c_attn(c_attn_w, c_attn_b), 
+          c_proj(c_proj_w, c_proj_b), 
+          n_heads(num_heads), 
+          head_dim(n_embd / num_heads) {}
+
+    // 實作 Softmax 函數
+    // 提示: softmax(x_i) = exp(x_i - max(x)) / sum(exp(x_j - max(x)))
+    // 請注意，這裡的輸入 attention_scores 可能是一個 (seq_len, seq_len) 的矩陣
+    // 必須對「每一列 (row)」計算 Softmax！
+    Eigen::MatrixXf apply_softmax(const Eigen::MatrixXf& scores) {
+        // 1. 找出每一列的最大值 (維度會變成 (seq_len, 1) 的 Vector)
+        Eigen::VectorXf row_max = scores.rowwise().maxCoeff();
+        
+        // 2. 減去列最大值 (數值穩定性：防溢位)
+        Eigen::MatrixXf centered = scores.colwise() - row_max;
+        
+        // 3. 取 exp 指數函數 (在 Eigen 中，數學運算通常要轉成 .array() 才能做 element-wise 運算)
+        Eigen::MatrixXf exp_scores = centered.array().exp();
+        
+        // 4. 計算每一列的總和
+        Eigen::VectorXf row_sum = exp_scores.rowwise().sum();
+        
+        // 5. 每一列除以其總和，得到最終的機率分佈
+        // 同理，這是一個廣播操作 (Broadcasting)，所以要用 colwise() / row_sum
+        return exp_scores.array().colwise() / row_sum.array();
+    }
+
+    Eigen::MatrixXf forward(const Eigen::MatrixXf& x) {
+        int seq_len = x.rows();
+        int n_embd = x.cols(); // 應該等於 n_heads * head_dim
+
+        // 1. 通過 c_attn 線性層得到合併的 Q, K, V 結果
+        // qkv_out 的維度會是 (seq_len, 3 * n_embd)
+        Eigen::MatrixXf qkv_out = c_attn.forward(x);
+
+        // 2. 切割 Q, K, V
+        // qkv_out 的前 1/3 是 Q，中間 1/3 是 K，最後 1/3 是 V
+        // Eigen 的 block(起始 row, 起始 col, row 長度, col 長度) 最適合用來做這件事！
+        Eigen::MatrixXf q = qkv_out.block(0, 0, seq_len, n_embd);
+        Eigen::MatrixXf k = qkv_out.block(0, n_embd, seq_len, n_embd);
+        Eigen::MatrixXf v = qkv_out.block(0, 2 * n_embd, seq_len, n_embd);
+
+        // 準備一個用來存放最終結果的矩陣 (seq_len, n_embd)
+        // 這是因為我們等一下要把各個 head 算完的結果拼接回原來的形狀
+        Eigen::MatrixXf out_reshaped(seq_len, n_embd);
+
+        // 3. Multi-Head Attention (多頭注意力) 計算
+        // 迴圈跑過所有的 head，分別計算並把結果填回 out_reshaped
+        for (int h = 0; h < n_heads; ++h) {
+            // 這個 head 的資料起始行數
+            int start_col = h * head_dim;
+
+            // (a) 取出這個 head 專屬的 q_h, k_h, v_h (維度都是：seq_len x head_dim)
+            Eigen::MatrixXf q_h = q.block(0, start_col, seq_len, head_dim);
+            Eigen::MatrixXf k_h = k.block(0, start_col, seq_len, head_dim);
+            Eigen::MatrixXf v_h = v.block(0, start_col, seq_len, head_dim);
+
+            // (b) 計算 Attention Score: (q_h * k_h^T) / sqrt(head_dim)
+            // 這裡直接使用 k_h.transpose() 來做矩陣轉置
+            // Q * K^T 出來的維度是 (seq_len, seq_len) 的方陣，代表任意兩個 seq 第 i, j 個位置的關聯分數
+            Eigen::MatrixXf scores = (q_h * k_h.transpose()) / std::sqrt(static_cast<float>(head_dim));
+
+            // (c) 加上 Causal Mask (遮罩)
+            // 在 GPT 這類語言模型中，第 i 個字「不應該看見」第 i+1 之後的字 (未來的資訊)
+            // 將上半三角 (不包含對角線) 設為一個非常小的數字 (如 -1e9)，這樣 Softmax 後就會變成 0 機率。
+            for (int i = 0; i < seq_len; ++i) {
+                for (int j = i + 1; j < seq_len; ++j) {
+                    scores(i, j) = -1e9f;
+                }
+            }
+
+            // (d) 通過剛才寫好的 Softmax 轉化為 0~1 之間的權重機率
+            scores = apply_softmax(scores);
+
+            // (e) 乘上 v_h 得到這個 head 加權過後的輸出
+            // scores 的維度是 (seq_len, seq_len)，v_h 是 (seq_len, head_dim)
+            // 矩陣相乘後得到的 head_out 維度就是 (seq_len, head_dim)
+            Eigen::MatrixXf head_out = scores * v_h;
+
+            // (f) 把算好的 head_out 塞回我們的 out_reshaped 矩陣中對應的 block 位置
+            out_reshaped.block(0, start_col, seq_len, head_dim) = head_out;
+        }
+
+        // 4. 最後通過 c_proj 投影層並回傳。這會融合所有 head 的特徵！
+        return c_proj.forward(out_reshaped);
+    }
+};
+
 // 宣告一個全域或類別內的變數來存放所有的 Tensor，確保生命週期夠長
 std::vector<char> global_byte_buffer;
 std::unordered_map<std::string, Tensor> state_dict;
@@ -191,6 +291,19 @@ int main() {
     if (state_dict.count("h.0.mlp.c_fc.weight")) {
         Linear mlp_fc(state_dict["h.0.mlp.c_fc.weight"], state_dict["h.0.mlp.c_fc.bias"]);
         std::cout << "[Test] h.0.mlp.c_fc (Linear) created successfully.\n";
+    }
+    
+    if (state_dict.count("h.0.attn.c_attn.weight")) {
+        // gpt2 的 n_embd 是 768，n_heads 是 12
+        SelfAttention attn(state_dict["h.0.attn.c_attn.weight"], state_dict["h.0.attn.c_attn.bias"],
+                           state_dict["h.0.attn.c_proj.weight"], state_dict["h.0.attn.c_proj.bias"],
+                           12, 768);
+        std::cout << "[Test] h.0.attn (SelfAttention) created successfully.\n";
+        
+        // 這裡暫時先不 forward 測試，等你寫好 todo 之後再解開測試！
+        Eigen::MatrixXf dummy_seq = Eigen::MatrixXf::Random(5, 768); // batch=1, seq_len=5
+        Eigen::MatrixXf attn_out = attn.forward(dummy_seq);
+        std::cout << "Attention output shape: " << attn_out.rows() << "x" << attn_out.cols() << "\n";
     }
     
     std::cout << "Step 3 Finished!\n";
