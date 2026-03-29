@@ -14,7 +14,8 @@ using json = nlohmann::json;
 
 #include <Eigen/Dense>
 
-// 定義一個 RowMajor 的動態大小矩陣型別，對標 numpy array
+// 定義一個 RowMajor 的動態大小矩陣型別
+// 因為 Eigen 預設是 ColumnMajor，而我們在讀取權重時是以 RowMajor 的方式存放的
 typedef Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> MatrixXfRow;
 
 // 定義一個儲存張量資訊的捷徑
@@ -312,7 +313,7 @@ struct GPT {
         x = ln_f.forward(x);
 
         // --- 4. 輸出語言模型 Logits ---
-        // GPT-2 的最後運算非常巧妙：它把 lm_head 的權重「借用」了 wte (Word Token Embedding) !
+        // GPT-2 的最後運算非常巧妙：它把 lm_head 的權重「借用」了 wte (Word Token Embedding)
         // 數學上： logits = x @ wte^T
         // 這裡 x 是 (seq_len, 768)，wte.transpose() 是 (768, 50257) 
         // 出來的 logits 會是 (seq_len, 50257)
@@ -345,11 +346,11 @@ void load_safetensors(const std::string& filename) {
     std::string header_json_str(header_len, '\0');
     file.read(&header_json_str[0], header_len);
 
-    // TODO: 使用 nlohmann::json 來解析這個字串
+    // 使用 nlohmann::json 來解析這個字串
     auto header = json::parse(header_json_str);
     // std::cout << header.dump(4) << std::endl;
     
-    // (為了不洗版，我們先印出前 200 個字元確認看看)
+    // 先印出前 200 個字元確認
     std::cout << "Header snippet: " << header_json_str.substr(0, 200) << "...\n";
 
     // 3. 剩下的檔案為原始的二進制權重資料
@@ -431,20 +432,20 @@ std::string decode_token(int token) {
 }
 
 int main() {
-    // 指向正確的路徑 (相對於 build 資料夾)
+    // gpt2 權重路徑
     std::string model_path = "gpt2.safetensors"; 
     
     std::cout << "Loading Safetensors..." << std::endl;
     load_safetensors(model_path);
 
-    // -- 測試 Linear 與 LayerNorm 是否能運作 --
+    // 測試 Linear 與 LayerNorm 是否能運作
     std::cout << "\nBuilding GPT-2 model..." << std::endl;
     GPT model(12, 12, 768); // 12層, 12個head, 768維度
     std::cout << "[Test] GPT model created successfully!\n\n";
 
-    // --- 自迴歸文字生成迴圈 (Autoregressive Generation Loop) ---
+    // Autoregressive Generation Loop
     std::string prompt = "User: Which mountain is the highest in the world?\nAssistant: The highest mountain is";
-    std::cout << prompt; // 先把 prompt 原始文字印出來
+    std::cout << prompt;
 
     // 1. 將輸入文字轉成 Tokens
     std::vector<int> tokens = encode_text(prompt);
