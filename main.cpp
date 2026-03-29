@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <unordered_map>
 #include <cmath>
+#include <array>
+#include <sstream>
+#include <memory>
 
 #include "json.hpp"
 using json = nlohmann::json;
@@ -257,11 +260,13 @@ struct GPT {
     int n_embd;
 
     GPT(int n_layer, int n_heads, int n_embd) 
-        : n_heads(n_heads), n_layer(n_layer), n_embd(n_embd),
-          // 這裡由於 state_dict 是全域變數，我們可以在初始化這裡抓取
-          wte(state_dict["wte.weight"]),
-          wpe(state_dict["wpe.weight"]),
-          ln_f(state_dict["ln_f.weight"], state_dict["ln_f.bias"]) 
+        : 
+        wte(state_dict["wte.weight"]),
+        wpe(state_dict["wpe.weight"]),
+        ln_f(state_dict["ln_f.weight"], state_dict["ln_f.bias"]),
+        n_heads(n_heads), 
+        n_layer(n_layer), 
+        n_embd(n_embd)
     {
         // 抓取所有的 12 層 Block
         for (int i = 0; i < n_layer; ++i) {
@@ -377,15 +382,57 @@ void load_safetensors(const std::string& filename) {
           state_dict[key] = t;
       }
   }
-  std::cout << "Parsed " << state_dict.size() << " tensors from the header.\n";
-  std::cout << "Example tensor key: " << state_dict.begin()->first << ", shape: (" 
+    std::cout << "Example tensor key: " << state_dict.begin()->first << ", shape: (" 
             << state_dict.begin()->second.row << ", " 
-            << state_dict.begin()->second.col << ")\n";
+            << state_dict.begin()->second.col << ")\n\n";
+}
+
+// ---------------------------------------------------------
+// Python Tokenizer 呼叫介面
+// ---------------------------------------------------------
+std::vector<int> encode_text(const std::string& text) {
+    // 將輸入寫入文字檔，避免 Bash 命令列長度或換行字元跳脫問題
+    std::ofstream out("prompt.txt");
+    out << text;
+    out.close();
+
+    // 呼叫我們寫好的 python 腳本
+    std::string cmd = "python tokenizer_helper.py encode";
+    std::array<char, 128> buffer;
+    std::string result;
+    std::unique_ptr<FILE, decltype(&pclose)> pipe(popen(cmd.c_str(), "r"), pclose);
+    
+    if (!pipe) throw std::runtime_error("popen() failed!");
+    while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
+        result += buffer.data();
+    }
+    
+    // 解析空白分隔的數字
+    std::vector<int> tokens;
+    std::stringstream ss(result);
+    int token;
+    while (ss >> token) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+std::string decode_token(int token) {
+    std::string cmd = "python tokenizer_helper.py decode " + std::to_string(token);
+    std::array<char, 128> buffer;
+    std::string result;
+    std::unique_ptr<FILE, decltype(&pclose)> pipe(popen(cmd.c_str(), "r"), pclose);
+    
+    if (!pipe) throw std::runtime_error("popen() failed!");
+    while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
+        result += buffer.data();
+    }
+    return result;
 }
 
 int main() {
     // 指向正確的路徑 (相對於 build 資料夾)
-    std::string model_path = "../gpt2.safetensors"; 
+    std::string model_path = "gpt2.safetensors"; 
     
     std::cout << "Loading Safetensors..." << std::endl;
     load_safetensors(model_path);
@@ -393,17 +440,40 @@ int main() {
     // -- 測試 Linear 與 LayerNorm 是否能運作 --
     std::cout << "\nBuilding GPT-2 model..." << std::endl;
     GPT model(12, 12, 768); // 12層, 12個head, 768維度
-    std::cout << "[Test] GPT model created successfully!\n";
+    std::cout << "[Test] GPT model created successfully!\n\n";
 
-    // 模擬一個手寫的 Token 陣列： "Hello World"
-    std::vector<int> dummy_tokens = {15496, 2159};
-    std::cout << "Running Forward Pass for 2 tokens...\n";
-    Eigen::MatrixXf logits = model.forward(dummy_tokens);
+    // --- 自迴歸文字生成迴圈 (Autoregressive Generation Loop) ---
+    std::string prompt = "User: Which mountain is the highest in the world?\nAssistant: The highest mountain is";
+    std::cout << prompt; // 先把 prompt 原始文字印出來
+
+    // 1. 將輸入文字轉成 Tokens
+    std::vector<int> tokens = encode_text(prompt);
+
+    int max_new_tokens = 20; // 預計生成幾個字
     
-    std::cout << "Logits shape: " << logits.rows() << "x" << logits.cols() << "\n";
-    std::cout << "Top-left 2x3 logits:\n" << logits.block(0, 0, 2, 3) << "\n";
+    // 開始生成！
+    for (int i = 0; i < max_new_tokens; ++i) {
+        // (a) 前向傳播，算出整句每一個位置的 Logits
+        Eigen::MatrixXf logits = model.forward(tokens);
+        
+        // (b) 只取「最後一個字」接下來的機率分佈
+        // Logits 的形狀是 (seq_len, vocab_size=50257)
+        // 取出最後一個 row: logits.row(logits.rows() - 1)
+        Eigen::VectorXf last_logits = logits.row(logits.rows() - 1);
+        
+        // (c) 選擇最高分的文字 ID (這稱作 Greedy Decoding / Argmax)
+        Eigen::Index best_token_id;
+        last_logits.maxCoeff(&best_token_id);
+        
+        // (d) 把這個新生成的 Token 塞進去陣列，準備下一次迴圈
+        tokens.push_back(best_token_id);
+        
+        // (e) 解碼並即時印出這個新字
+        std::string new_word = decode_token(best_token_id);
+        std::cout << new_word << std::flush;
+    }
     
-    std::cout << "\nStep 5 Finished! We have a working GPT-2 forward pass.\n";
+    std::cout << "\n\nStep 6 Finished! We have built a full GPT-2 from scratch in C++!\n";
     
     return 0;
 }
