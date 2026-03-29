@@ -1,5 +1,15 @@
-eigen-3.4.0/
-json.hpp
+# Ignore generated directories
+bin/
+lib/
+
+# Ignore downloaded weights
 gpt2.safetensors
-build/
-CMakeLists.txt
+
+# Ignore compiled executables (Windows)
+*.exe
+*.out
+
+# Object files
+*.o
+
+prompt.txt
